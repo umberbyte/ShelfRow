@@ -13,6 +13,12 @@ enum CoverExtractionOutcome: String, Sendable {
     case generated
     /// The file opened, but holds no page usable as a cover.
     case noUsableCover
+    /// The same, for a RAR or 7z, by a build that can read them.
+    ///
+    /// Builds up to 2.4.1 could not, and put every such book down as
+    /// `noUsableCover` without having seen inside. Those answers are worth
+    /// asking for again and these are not, so the two are told apart.
+    case noUsableCoverInArchive
     /// The file could not be opened at all — volume unmounted, moved, deleted.
     case unreachable
 }
@@ -63,18 +69,23 @@ actor CoverExtractionStore {
     private static let logger = Logger(subsystem: ThumbnailCache.appIdentifier, category: "CoverExtraction")
 
     /// The books generation has already been run against, whatever came of it.
-    func attemptedItemIDs() -> Set<UUID> {
+    ///
+    /// Except the RAR and 7z books given that an earlier build wrote off unread.
+    func attemptedItemIDs(archiveItemIDs: Set<UUID> = []) -> Set<UUID> {
         do {
             let records = try modelContext.fetch(FetchDescriptor<CoverExtractionRecord>())
             Self.logger.info("Cover generation has \(records.count, privacy: .public) books on record")
-            return Set(records.map(\.itemID))
+            return Set(records.lazy.filter { record in
+                !(record.outcome == .noUsableCover && archiveItemIDs.contains(record.itemID))
+            }.map(\.itemID))
         } catch {
             Self.logger.error("Could not read cover extraction records: \(error.localizedDescription, privacy: .public)")
             return []
         }
     }
 
-    func record(_ outcomes: CoverExtractionOutcomes) {
+    /// `archiveItemIDs` says which of them are RAR or 7z books.
+    func record(_ outcomes: CoverExtractionOutcomes, archiveItemIDs: Set<UUID> = []) {
         guard !outcomes.isEmpty else { return }
 
         do {
@@ -96,7 +107,8 @@ actor CoverExtractionStore {
             }
 
             apply(outcomes.generated, .generated)
-            apply(outcomes.withoutCover, .noUsableCover)
+            apply(outcomes.withoutCover.filter { !archiveItemIDs.contains($0) }, .noUsableCover)
+            apply(outcomes.withoutCover.filter { archiveItemIDs.contains($0) }, .noUsableCoverInArchive)
             apply(outcomes.unreachable, .unreachable)
             try modelContext.save()
 

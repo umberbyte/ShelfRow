@@ -168,7 +168,7 @@ enum KeywordEquivalenceCodec {
 /// Serialized into `Shelf.smartConditionsJson` using the same top-level keys
 /// as the legacy Stackroom XML ("Keyword Condition", "Date Condition", ...)
 /// so that imported legacy definitions keep working.
-struct SmartConditions: Equatable, Sendable {
+nonisolated struct SmartConditions: Equatable, Sendable {
     struct Keyword: Equatable, Sendable {
         var field: String = "Title" // Title / Author / Genre / Relation / Keyword A / Keyword B / Neta
         var text: String = ""
@@ -262,7 +262,7 @@ enum SmartConditionsCodec {
     }
 
     /// Encodes conditions into a JSON string, omitting disabled categories.
-    static func encode(_ conditions: SmartConditions) -> String? {
+    nonisolated static func encode(_ conditions: SmartConditions) -> String? {
         var dict: [String: Any] = [:]
 
         if let keyword = conditions.keyword, !keyword.text.isEmpty {

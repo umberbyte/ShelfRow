@@ -132,7 +132,7 @@ struct LibraryRegistrar {
 
         // Already here: keep the one book and take the chance to renew its
         // access, which is the other half of what re-dropping a file is for.
-        if let existing = index.itemsByPath[relativePath] {
+        if let existing = index.item(atPath: relativePath) {
             if let bookmark = fact.bookmarkData {
                 vault.setBookmark(bookmark, for: existing.id, saveImmediately: !deferBookmarkSave)
             }
@@ -200,7 +200,7 @@ struct LibraryRegistrar {
     /// Records a page count that has come back, and the type it implies when the
     /// file name did not already say.
     func apply(_ update: DroppedFilePageCountUpdate, index: LibraryRegistrationIndex) {
-        guard let item = index.models[update.itemID] else { return }
+        guard let item = index.item(withID: update.itemID) else { return }
 
         item.pages = update.pageCount
         if update.shouldApplyAutoBookType,

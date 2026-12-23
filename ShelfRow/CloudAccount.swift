@@ -103,6 +103,13 @@ final class CloudAccountMonitor {
     var pendingUploads: Int? { uploadCounts?.pending }
     private(set) var isReceivingRounds = false
 
+    /// Whether something is on its way to or from iCloud at this moment.
+    ///
+    /// `isSyncing` answers whether the job is finished, and so stays true through
+    /// the gaps. This is the light on the front: on while there is traffic.
+    var isExchanging: Bool { exchanges.isActive }
+    private var exchanges = CloudExchanges()
+
     private static let settledAfter: TimeInterval = 90
     private var settleTask: Task<Void, Never>?
 
@@ -146,8 +153,13 @@ final class CloudAccountMonitor {
             // `Event` is a non-Sendable class, so everything needed is read here,
             // on the main queue the notification was delivered to.
             guard let event = notification.userInfo?[NSPersistentCloudKitContainer.eventNotificationUserInfoKey]
-                    as? NSPersistentCloudKitContainer.Event,
-                  event.endDate != nil else { return }
+                    as? NSPersistentCloudKitContainer.Event else { return }
+            let identifier = event.identifier
+            let hasEnded = event.endDate != nil
+            MainActor.assumeIsolated {
+                self?.exchanges.record(identifier, hasEnded: hasEnded)
+            }
+            guard hasEnded else { return }
             let succeeded = event.succeeded
             let error = event.error as? NSError
             let message = Self.describe(error)
@@ -231,6 +243,7 @@ final class CloudAccountMonitor {
             lastSyncErrorMessage = nil
             throttledUntil = nil
             isReceivingRounds = false
+            exchanges.removeAll()
             uploadCounts = nil
             settleTask?.cancel()
             lastPurgeMessage = ours.isEmpty

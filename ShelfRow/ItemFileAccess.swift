@@ -174,17 +174,10 @@ nonisolated enum CoverSelector {
             return sequenceData
         }
 
-        for page in pages {
-            guard let data = ItemFileAccess.loadPageData(bookURL: bookURL, page: page),
-                  let characteristics = imageCharacteristics(from: data),
-                  characteristics.isPortrait,
-                  !characteristics.isMonochrome else {
-                continue
-            }
-            return data
+        return ItemFileAccess.firstPageData(bookURL: bookURL, pages: pages) { data in
+            guard let characteristics = imageCharacteristics(from: data) else { return false }
+            return characteristics.isPortrait && !characteristics.isMonochrome
         }
-
-        return nil
     }
 
     /// Reads the pixel dimensions of an image file without decoding it.
@@ -616,11 +609,14 @@ nonisolated enum ItemFileAccess {
         return imageExtensions.contains(ext) && !name.contains("__MACOSX") && !base.hasPrefix(".")
     }
 
-    /// Lists image pages inside a ZIP archive or an image folder, sorted by name.
+    /// Lists image pages inside an archive (ZIP, RAR, 7z) or an image folder,
+    /// sorted by name.
     static func listPages(at url: URL) -> [BookPage] {
         let names: [String]
         if url.pathExtension.lowercased() == "zip" {
             names = ZipExtractor.listFiles(at: url).filter { isImageFile($0) }.sorted()
+        } else if ArchiveReader.handles(url) {
+            names = ArchiveReader.listFiles(at: url).filter { isImageFile($0) }.sorted()
         } else {
             var isDir: ObjCBool = false
             guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue,
@@ -632,11 +628,30 @@ nonisolated enum ItemFileAccess {
         return names.enumerated().map { BookPage(id: $0.offset, name: $0.element) }
     }
 
-    /// Loads the raw image data for a page of a book (ZIP entry or folder file).
+    /// Loads the raw image data for a page of a book (archive entry or folder
+    /// file).
     static func loadPageData(bookURL: URL, page: BookPage) -> Data? {
         if bookURL.pathExtension.lowercased() == "zip" {
             return ZipExtractor.extractFile(archiveURL: bookURL, fileName: page.name)
         }
+        if ArchiveReader.handles(bookURL) {
+            return ArchiveReader.extractFile(archiveURL: bookURL, fileName: page.name)
+        }
         return try? Data(contentsOf: bookURL.appendingPathComponent(page.name))
+    }
+
+    /// The first page, in the order given, whose image data is accepted.
+    static func firstPageData(
+        bookURL: URL,
+        pages: [BookPage],
+        where accepts: (Data) -> Bool
+    ) -> Data? {
+        if ArchiveReader.handles(bookURL) {
+            return ArchiveReader.firstData(in: bookURL, orderedNames: pages.map(\.name), where: accepts)
+        }
+        for page in pages {
+            if let data = loadPageData(bookURL: bookURL, page: page), accepts(data) { return data }
+        }
+        return nil
     }
 }

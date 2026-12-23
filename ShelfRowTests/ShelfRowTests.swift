@@ -300,6 +300,20 @@ struct ShelfRowTests {
         #expect(attempted == [book])
     }
 
+    /// Builds that could not read a RAR recorded it as holding no cover. Those
+    /// are asked again once; the answer of a build that can read it stands.
+    @Test func archivesWrittenOffUnreadAreTriedOnceMore() async throws {
+        let store = try makeCoverExtractionStore()
+        let rar = UUID()
+        let zip = UUID()
+
+        await store.record(CoverExtractionOutcomes(withoutCover: [rar, zip]))
+        #expect(await store.attemptedItemIDs(archiveItemIDs: [rar]) == [zip])
+
+        await store.record(CoverExtractionOutcomes(withoutCover: [rar]), archiveItemIDs: [rar])
+        #expect(await store.attemptedItemIDs(archiveItemIDs: [rar]) == [rar, zip])
+    }
+
     @Test func coverExtractionStoreForgetsBooksNoLongerInTheLibrary() async throws {
         let store = try makeCoverExtractionStore()
         let kept = UUID()

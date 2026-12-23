@@ -116,7 +116,51 @@ final class LibraryStore {
         return ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
     }
 
+    /// The list as last shown, being read back while the window is put up.
+    @ObservationIgnored private(set) var savedList: Task<LibraryListCache?, Never>?
+    @ObservationIgnored private var savedListLocation: (file: URL, storeIdentity: String)?
+
+    /// Only once the store is open: before that it may yet be replaced, and a
+    /// list matched against the file on its way out would be the wrong one.
+    private func loadSavedList() {
+        #if DEBUG
+        let directory = Self.launchMeasurementDirectory
+        #else
+        let directory: URL? = nil
+        #endif
+        guard let storeDirectory = try? directory ?? StoreFileBackup.storeDirectory(),
+              let identity = LibraryListCache.identity(
+                ofStoreAt: storeDirectory.appendingPathComponent(StoreFileBackup.libraryStoreName)
+              ) else { return }
+        let file = (directory ?? ThumbnailCache.diskCacheDirectory.deletingLastPathComponent())
+            .appendingPathComponent("library-list.cache")
+        savedListLocation = (file, identity)
+        savedList = Task.detached(priority: .userInitiated) {
+            let list = LibraryListCache.read(from: file, storeIdentity: identity)
+            LaunchLog.mark("saved list read (\(list?.items.count ?? 0))")
+            return list
+        }
+    }
+
+    /// Saves the list for the next launch.
+    func saveList(_ list: LibraryListCache) async {
+        guard let savedListLocation else { return }
+        await Task.detached(priority: .utility) {
+            list.write(to: savedListLocation.file, storeIdentity: savedListLocation.storeIdentity)
+        }.value
+    }
+
     init() {
+        #if DEBUG
+        if let measured = Self.launchMeasurementContainer() {
+            container = measured
+            mode = .local
+            syncEnabled = false
+            LaunchLog.mark("store open")
+            loadSavedList()
+            return
+        }
+        #endif
         if Self.isRunningTests {
             let schema = Schema(Self.libraryModels + Self.localModels)
             guard let scratch = try? ModelContainer(
@@ -206,10 +250,63 @@ final class LibraryStore {
 
         UserDefaults.standard.set(mode.rawValue, forKey: DefaultsKey.lastMode)
         Self.logger.info("Opened the library in \(self.mode.rawValue, privacy: .public) mode")
+        LaunchLog.mark("store open")
+        loadSavedList()
         BookmarkVault.shared.attach(to: container)
         BookmarkVault.shared.adoptBookmarksStoredOnModels()
         StoreFileBackup.scheduleStartupBackup()
     }
+
+    #if DEBUG
+    /// Where `--measure-launch <directory>` keeps its library, or nil for an
+    /// ordinary launch.
+    ///
+    /// The time from the icon to the list is only meaningful against a library
+    /// the size of a real one, read from disk by a process that has just
+    /// started. This stands one up beside the person's own and never opens that.
+    static let launchMeasurementDirectory: URL? = {
+        let arguments = ProcessInfo.processInfo.arguments
+        guard let flag = arguments.firstIndex(of: "--measure-launch"),
+              arguments.indices.contains(flag + 1) else { return nil }
+        return URL(fileURLWithPath: arguments[flag + 1], isDirectory: true)
+    }()
+
+    private static func launchMeasurementContainer() -> ModelContainer? {
+        guard let directory = launchMeasurementDirectory else { return nil }
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let schema = Schema(libraryModels + localModels)
+            let container = try ModelContainer(for: schema, configurations: ModelConfiguration(
+                schema: schema,
+                url: directory.appendingPathComponent(StoreFileBackup.libraryStoreName),
+                cloudKitDatabase: .none
+            ))
+            let context = container.mainContext
+            guard try context.fetchCount(FetchDescriptor<Item>()) == 0 else { return container }
+
+            let shelves = (0..<30).map { Shelf(title: "シェルフ\($0)", icon: 0, type: 0, sortOrder: $0 * 10) }
+            shelves.forEach { context.insert($0) }
+            var held = [[Item]](repeating: [], count: shelves.count)
+            for number in 0..<19_400 {
+                let item = Item(
+                    relativePath: "Files/本棚/(一般)[作者\(number % 900)]作品名\(number * 7919 % 19_400) 第\(number % 40)巻.zip",
+                    title: "作品名\(number * 7919 % 19_400) 第\(number % 40)巻",
+                    author: "作者\(number % 900)", rating: number % 6, isUnread: number % 3 == 0,
+                    genre: "一般", relation: "シリーズ\(number % 1200)", keywordA: "キーワード\(number % 50)",
+                    addedDate: Date(timeIntervalSince1970: 1_500_000_000 + Double(number) * 10_000),
+                    pages: number % 200, bookType: number % 3
+                )
+                context.insert(item)
+                held[number % shelves.count].append(item)
+            }
+            for (shelf, items) in zip(shelves, held) { shelf.items = items }
+            try context.save()
+            return container
+        } catch {
+            fatalError("Could not prepare the launch measurement library: \(error)")
+        }
+    }
+    #endif
 
     /// Waits for the instance being replaced to finish quitting.
     ///

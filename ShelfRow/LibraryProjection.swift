@@ -4,14 +4,6 @@ import OSLog
 import SwiftData
 import SwiftUI
 
-/// IDs are captured once per result, avoiding managed-property reads during
-/// SwiftUI's identity scan of the entire lazy collection on every keypress.
-struct LibraryDisplayRow: Identifiable {
-    let id: UUID
-    let index: Int
-    let item: Item
-}
-
 /// Only these panes observe rapidly changing selection; the root and sidebar do not.
 struct LibraryPane<Content: View>: View {
     @ViewBuilder var content: () -> Content
@@ -69,6 +61,11 @@ final class LibraryRegistrationIndex {
     private(set) var models: [UUID: Item] = [:]
     /// The same models, by the path that identifies them in the library.
     private(set) var itemsByPath: [String: Item] = [:]
+
+    /// Every path in the library, for an index filled without its models. The
+    /// few a drop turns out to concern are fetched when it does.
+    private var idsByPath: [String: UUID] = [:]
+    private var fetchModel: ((UUID) -> Item?)?
     /// What the list draws from, kept beside the models it was taken from.
     private(set) var snapshots: [LibraryItemSnapshot] = []
 
@@ -81,6 +78,8 @@ final class LibraryRegistrationIndex {
         self.models = models
         self.snapshots = snapshots
 
+        idsByPath.removeAll()
+        fetchModel = nil
         itemsByPath.removeAll(keepingCapacity: true)
         pathsByID.removeAll(keepingCapacity: true)
         for (id, item) in models {
@@ -90,12 +89,40 @@ final class LibraryRegistrationIndex {
         }
     }
 
+    /// Takes the library's paths, leaving its models to be fetched one by one.
+    func replace(paths: LibraryPathTable, fetchModel: @escaping (UUID) -> Item?) {
+        models.removeAll()
+        itemsByPath.removeAll()
+        snapshots = []
+        idsByPath = paths.idsByPath
+        pathsByID = paths.pathsByID
+        self.fetchModel = fetchModel
+    }
+
+    /// Whether anything has been put in yet.
+    var isEmpty: Bool { models.isEmpty && idsByPath.isEmpty }
+
+    func item(atPath path: String) -> Item? {
+        if let item = itemsByPath[path] { return item }
+        guard let id = idsByPath[path], let item = item(withID: id) else { return nil }
+        itemsByPath[path] = item
+        return item
+    }
+
+    func item(withID id: UUID) -> Item? {
+        if let item = models[id] { return item }
+        guard let item = fetchModel?(id) else { return nil }
+        models[id] = item
+        return item
+    }
+
     /// Records a book whose path has changed — moved, renamed, or newly
     /// registered. The old key goes with it, or the file that used to be there
     /// would still answer to its name.
     func update(_ item: Item, relativePath: String) {
         if let previous = pathsByID[item.id], previous != relativePath {
             itemsByPath[previous] = nil
+            idsByPath[previous] = nil
         }
         models[item.id] = item
         itemsByPath[relativePath] = item
@@ -106,24 +133,51 @@ final class LibraryRegistrationIndex {
     func remove(_ itemID: UUID) {
         if let path = pathsByID.removeValue(forKey: itemID) {
             itemsByPath[path] = nil
+            idsByPath[path] = nil
         }
         models[itemID] = nil
     }
 }
 
-struct LibraryItemSnapshot: Sendable, Equatable {
+/// The library's paths both ways round, worked out away from the main actor.
+nonisolated struct LibraryPathTable: Sendable {
+    let idsByPath: [String: UUID]
+    let pathsByID: [UUID: String]
+
+    init(_ items: [LibraryItemSnapshot]) {
+        idsByPath = Dictionary(items.map { ($0.relativePath, $0.id) }, uniquingKeysWith: { first, _ in first })
+        pathsByID = Dictionary(items.map { ($0.id, $0.relativePath) }, uniquingKeysWith: { first, _ in first })
+    }
+}
+
+/// How the list words its dates.
+///
+/// Worked out for the rows being drawn. Doing it for every book each time the
+/// library was read cost more than anything else done with what had been read.
+nonisolated enum LibraryDateText {
+    static func text(_ date: Date?) -> String {
+        date?.formatted(date: .numeric, time: .omitted) ?? "—"
+    }
+}
+
+nonisolated struct LibraryItemSnapshot: Sendable, Equatable {
     let id: UUID
+    /// Where the file is, within its volume. Not shown; it is what a dropped
+    /// file is recognised by.
+    let relativePath: String
     let title, author, genre, relation, keywordA, keywordB, memo: String
     let rating, bookType, pages: Int
     let isUnread: Bool
     let addedDate: Date
     let lastReadDate: Date?
-    let addedDateText: String
-    let lastReadDateText: String
+
+    nonisolated var addedDateText: String { LibraryDateText.text(addedDate) }
+    nonisolated var lastReadDateText: String { LibraryDateText.text(lastReadDate) }
 
     @MainActor init(_ item: Item) {
         self.init(
             id: item.id,
+            relativePath: item.relativePath,
             title: item.title,
             author: item.author,
             genre: item.genre,
@@ -142,6 +196,7 @@ struct LibraryItemSnapshot: Sendable, Equatable {
 
     nonisolated init(
         id: UUID,
+        relativePath: String = "",
         title: String,
         author: String,
         genre: String,
@@ -157,6 +212,7 @@ struct LibraryItemSnapshot: Sendable, Equatable {
         lastReadDate: Date?
     ) {
         self.id = id
+        self.relativePath = relativePath
         self.title = title
         self.author = author
         self.genre = genre
@@ -170,8 +226,6 @@ struct LibraryItemSnapshot: Sendable, Equatable {
         self.isUnread = isUnread
         self.addedDate = addedDate
         self.lastReadDate = lastReadDate
-        self.addedDateText = addedDate.formatted(date: .numeric, time: .omitted)
-        self.lastReadDateText = lastReadDate?.formatted(date: .numeric, time: .omitted) ?? "—"
     }
 
     nonisolated func value(for field: KeywordEquivalenceField) -> String {
@@ -186,7 +240,7 @@ struct LibraryItemSnapshot: Sendable, Equatable {
     }
 }
 
-struct LibraryShelfSnapshot: Sendable, Equatable {
+nonisolated struct LibraryShelfSnapshot: Sendable, Equatable {
     let id: UUID
     let conditions: SmartConditions?
     let itemIDs: Set<UUID>
@@ -212,12 +266,12 @@ struct LibraryShelfSnapshot: Sendable, Equatable {
     }
 }
 
-struct LibrarySnapshotPayload: Sendable, Equatable {
+nonisolated struct LibrarySnapshotPayload: Sendable, Equatable {
     let items: [LibraryItemSnapshot]
     let shelves: [LibraryShelfSnapshot]
 }
 
-struct LibraryListRowSnapshot: Identifiable, Sendable, Equatable {
+nonisolated struct LibraryListRowSnapshot: Identifiable, Sendable, Equatable {
     let id: UUID
     let title: String
     let author: String
@@ -229,8 +283,11 @@ struct LibraryListRowSnapshot: Identifiable, Sendable, Equatable {
     let bookType: Int
     let pages: Int
     let isUnread: Bool
-    let addedDateText: String
-    let lastReadDateText: String
+    let addedDate: Date
+    let lastReadDate: Date?
+
+    nonisolated var addedDateText: String { LibraryDateText.text(addedDate) }
+    nonisolated var lastReadDateText: String { LibraryDateText.text(lastReadDate) }
 
     nonisolated init(_ item: LibraryItemSnapshot) {
         id = item.id
@@ -244,8 +301,40 @@ struct LibraryListRowSnapshot: Identifiable, Sendable, Equatable {
         bookType = item.bookType
         pages = item.pages
         isUnread = item.isUnread
-        addedDateText = item.addedDateText
-        lastReadDateText = item.lastReadDateText
+        addedDate = item.addedDate
+        lastReadDate = item.lastReadDate
+    }
+}
+
+/// Puts edits into the value copies the list is drawn from.
+///
+/// The list shows copies taken when the library was last read, so changing a
+/// book in the store changes nothing on screen. Reading the library back takes
+/// seconds, and longer while a sync is running; these replace the few copies
+/// that are out of date instead.
+nonisolated enum LibraryEditPatch {
+    /// Replaces the edited books among the snapshots, by the index kept of them.
+    /// A book the index does not have yet is left for the read that will add it.
+    static func apply(
+        _ edits: [LibraryItemSnapshot],
+        to snapshots: inout [LibraryItemSnapshot],
+        indices: [UUID: Int]
+    ) {
+        for edit in edits {
+            guard let index = indices[edit.id],
+                  snapshots.indices.contains(index),
+                  snapshots[index].id == edit.id else { continue }
+            snapshots[index] = edit
+        }
+    }
+
+    /// Replaces the rows on screen that show an edited book.
+    static func apply(_ edits: [LibraryItemSnapshot], to rows: inout [LibraryListRowSnapshot]) {
+        let byID = Dictionary(edits.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
+        for index in rows.indices {
+            guard let edit = byID[rows[index].id] else { continue }
+            rows[index] = LibraryListRowSnapshot(edit)
+        }
     }
 }
 
@@ -262,6 +351,23 @@ nonisolated enum LibraryListSnapshot {
         return orderedIDs.compactMap { id in
             byID[id].map(LibraryListRowSnapshot.init)
         }
+    }
+}
+
+/// What the view looks books up by after a read, built off the main actor.
+nonisolated struct LibrarySnapshotTables: Sendable {
+    let indices: [UUID: Int]
+    let paths: LibraryPathTable
+
+    @concurrent
+    static func make(from items: [LibraryItemSnapshot]) async -> LibrarySnapshotTables {
+        LibrarySnapshotTables(
+            indices: Dictionary(
+                items.enumerated().map { ($0.element.id, $0.offset) },
+                uniquingKeysWith: { first, _ in first }
+            ),
+            paths: LibraryPathTable(items)
+        )
     }
 }
 
@@ -284,6 +390,7 @@ actor LibrarySnapshotReader {
             items.append(
                 LibraryItemSnapshot(
                     id: item.id,
+                    relativePath: item.relativePath,
                     title: item.title,
                     author: item.author,
                     genre: item.genre,
@@ -461,6 +568,13 @@ actor LibraryProjectionWorker {
     private var sortedItems: [LibraryItemSnapshot] = []
     private var cachedSortKey: ItemSortKey?
     private var normalizedText: [UUID: [String]] = [:]
+
+    /// These copies in the order last sorted, if they are what was sorted.
+    ///
+    /// What is saved for the next launch, so that its sort finds the work done.
+    func sortedItems(forGeneration generation: UInt64) -> [LibraryItemSnapshot]? {
+        cachedGeneration == generation ? sortedItems : nil
+    }
 
     func project(
         _ items: [LibraryItemSnapshot],

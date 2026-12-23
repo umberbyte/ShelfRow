@@ -205,9 +205,10 @@
 				};
 			};
 			buildConfigurationList = 467E51F63059992E00EDD734 /* Build configuration list for PBXProject "ShelfRow" */;
-			developmentRegion = en;
+			developmentRegion = ja;
 			hasScannedForEncodings = 0;
 			knownRegions = (
+				ja,
 				en,
 				Base,
 			);
@@ -428,6 +429,10 @@
 					"@executable_path/../Frameworks",
 				);
 				MARKETING_VERSION = 2.4.1;
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-larchive",
+				);
 				PRODUCT_BUNDLE_IDENTIFIER = com.eureka.ShelfRow;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				REGISTER_APP_GROUPS = YES;
@@ -435,6 +440,7 @@
 				SWIFT_APPROACHABLE_CONCURRENCY = YES;
 				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
 				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_OBJC_BRIDGING_HEADER = "ShelfRow/ShelfRow-Bridging-Header.h";
 				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
 				SWIFT_VERSION = 5.0;
 			};
@@ -461,6 +467,10 @@
 					"@executable_path/../Frameworks",
 				);
 				MARKETING_VERSION = 2.4.1;
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-larchive",
+				);
 				PRODUCT_BUNDLE_IDENTIFIER = com.eureka.ShelfRow;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				REGISTER_APP_GROUPS = YES;
@@ -468,6 +478,7 @@
 				SWIFT_APPROACHABLE_CONCURRENCY = YES;
 				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
 				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_OBJC_BRIDGING_HEADER = "ShelfRow/ShelfRow-Bridging-Header.h";
 				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
 				SWIFT_VERSION = 5.0;
 			};

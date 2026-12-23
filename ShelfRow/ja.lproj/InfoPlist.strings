@@ -1,0 +1,4 @@
+/* The app's interface is Japanese. This file is what declares it: without a
+   ja.lproj, macOS takes the app for an English one and shows the menu bar and
+   the text fields' context menus — which it supplies — in English. */
+"CFBundleDisplayName" = "ShelfRow";

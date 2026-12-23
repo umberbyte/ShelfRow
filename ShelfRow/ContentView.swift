@@ -5,6 +5,7 @@
 //  Created by Go Sugawara on 2026/09/16.
 //
 
+import OSLog
 import SwiftUI
 import SwiftData
 import CoreData
@@ -212,13 +213,14 @@ enum ItemSortKey: String, CaseIterable, Identifiable, Hashable, Sendable {
 
 struct ContentView: View {
     @Environment(\.modelContext) private var modelContext
+    private static let logger = Logger(subsystem: ThumbnailCache.appIdentifier, category: "Library")
+
     @Environment(\.openSettings) private var openSettings
     @Environment(\.colorScheme) private var colorScheme
     @Environment(LibraryStore.self) private var libraryStore
     @Environment(ThumbnailDistributionCoordinator.self) private var thumbnailDistribution
 
     // DB Queries
-    @Query private var allItems: [Item]
     @Query(sort: \Shelf.title) private var shelves: [Shelf]
 
     // AppStorage Settings (Customizable metadata labels; empty = classic default)
@@ -302,8 +304,6 @@ struct ContentView: View {
     @AppStorage("listColumnWidthsByCollection") private var collectionColumnWidthsRaw = "{}"
 
     // Cached filtered/sorted items (recomputed only when displayToken changes)
-    @State private var displayItems: [Item] = []
-    @State private var displayRows: [LibraryDisplayRow] = []
     @State private var displayListRows: [LibraryListRowSnapshot] = []
     @State private var displayListGeneration: UInt64 = 0
     @State private var libraryItemCount = 0
@@ -332,7 +332,6 @@ struct ContentView: View {
     /// The search the list currently shows the results of, so a change that is
     /// not a keystroke can be answered without waiting.
     @State private var lastProjectedSearchText = ""
-    @State private var isUpdatingLibrary = false
     @State private var hasLoadedLibrary = false
     @State private var unreadCount = 0
     @State private var shelfCounts: [UUID: Int] = [:]
@@ -340,10 +339,26 @@ struct ContentView: View {
     @State private var snapshotGeneration: UInt64 = 0
     @State private var projectionItems: [LibraryItemSnapshot] = []
     @State private var projectionShelves: [LibraryShelfSnapshot] = []
-    @State private var projectionModels: [UUID: Item] = [:]
+    /// The objects behind the rows, fetched as they are needed.
+    @State private var models = LibraryModels()
+    /// Counts what this view itself added, deleted or put on a shelf. A read of
+    /// the library that such a change overtook does not know of it, and showing
+    /// it would undo what is on screen.
+    @State private var ownStructureRevision: UInt64 = 0
+    @State private var listSaveTask: Task<Void, Never>?
     @State private var projectionIndices: [UUID: Int] = [:]
     @State private var pendingUpdatedItemIDs: Set<UUID> = []
     @State private var requiresFullProjectionSnapshot = true
+    /// Counts every change to the copies the list is projected from. The worker
+    /// re-sorts when it moves, and a projection that finds it moved while it ran
+    /// was made from copies that are no longer current.
+    @State private var projectionRevision: UInt64 = 0
+    /// Books edited since the running read of the library began. The read may
+    /// have passed them already, and its older answer must not replace the edit.
+    @State private var editedDuringRead: Set<UUID> = []
+    /// Re-sorts and re-counts after an edit. Apart from `projectionTask`, so
+    /// that rating a book does not cancel a read of the library.
+    @State private var editProjectionTask: Task<Void, Never>?
     @State private var inspectorDraft = InspectorDraft()
     @State private var inspectorDraftItemID: UUID?
     @State private var inspectorDraftIsDirty = false
@@ -389,17 +404,26 @@ struct ContentView: View {
 
     private var selectedItem: Item? {
         guard let selectedID = selectedItemID else { return nil }
-        if let index = selectedDisplayIndex,
-           displayItems.indices.contains(index),
-           displayItems[index].id == selectedID {
-            return displayItems[index]
-        }
-        if let visible = displayItems.first(where: { $0.id == selectedID }) {
-            return visible
-        }
-        // The projection's own models first: a book registered a moment ago is
-        // in there before the query has heard about the save.
-        return projectionModels[selectedID] ?? allItems.first(where: { $0.id == selectedID })
+        return shownItem(selectedID, near: selectedDisplayIndex)
+    }
+
+    /// How many rows either side come along when a book has to be fetched.
+    private static let modelFetchRadius = 40
+
+    /// The book behind a row. Its neighbours are fetched with it, so walking or
+    /// scrolling through the list asks the store once in a while, not per row.
+    private func shownItem(_ id: UUID, near index: @autoclosure () -> Int?) -> Item? {
+        models.item(id, in: modelContext, alongside: {
+            guard let index = index(), displayListRows.indices.contains(index) else { return [] }
+            let lower = max(0, index - Self.modelFetchRadius)
+            let upper = min(displayListRows.count, index + Self.modelFetchRadius)
+            return displayListRows[lower..<upper].map(\.id)
+        }())
+    }
+
+    /// Every book there is, for maintenance that goes through them all.
+    private func storedItems() -> [Item] {
+        (try? modelContext.fetch(FetchDescriptor<Item>())) ?? []
     }
 
     private var typeNames: [String] {
@@ -630,7 +654,8 @@ struct ContentView: View {
             }
         }
         .onAppear {
-            refreshDisplayItems()
+            LaunchLog.mark("window content")
+            openLibrary()
             // Apply security lock if enabled
             if lockEnabled && !passwordValue.isEmpty {
                 isLocked = true
@@ -702,7 +727,7 @@ struct ContentView: View {
                     Text(currentCollectionTitle)
                         .font(displayMetrics.font(21, weight: .bold))
                         .foregroundStyle(primaryTextColor)
-                    Text("\(displayItems.count.formatted()) 項目")
+                    Text("\(displayListRows.count.formatted()) 項目")
                         .font(displayMetrics.font(13))
                         .foregroundStyle(secondaryTextColor)
                 }
@@ -1177,7 +1202,13 @@ struct ContentView: View {
                 .background(modernIconButtonBackground)
                 .help("環境設定")
 
-                Spacer()
+                SyncLampView(
+                    isReadingLibrary: hasLoadedLibrary && libraryReads.isReading,
+                    metrics: displayMetrics,
+                    textColor: primaryTextColor
+                )
+
+                Spacer(minLength: 0)
             }
             .padding(.horizontal, displayMetrics.space(8))
             .padding(.vertical, displayMetrics.space(7))
@@ -1441,7 +1472,7 @@ struct ContentView: View {
     // MARK: - Main Content Pane (List/Grid)
     private var mainContentPane: some View {
         VStack(spacing: 0) {
-            let itemsToDisplay = displayItems
+            let itemsToDisplay = displayListRows
             let rowColumns = listColumns
             let rowTypeNames = typeNames
 
@@ -1485,17 +1516,18 @@ struct ContentView: View {
                                 )],
                                 spacing: displayMetrics.rowSpace(16)
                             ) {
-                                ForEach(displayRows) { row in
-                                    let item = row.item
-                                    // Double-tap must be attached BEFORE single-tap,
-                                    // otherwise the single-tap gesture swallows it.
-                                    GridItemCardView(item: item, isSelected: isItemSelected(item), metrics: displayMetrics)
-                                        .contentShape(Rectangle()) // full-card hit area
-                                        .id(item.id)
-                                        .overlay(clickOverlay(for: item))
-                                        .contextMenu {
-                                            itemContextMenu(item)
-                                        }
+                                ForEach(displayListRows) { row in
+                                    if let item = shownItem(row.id, near: displayListRows.firstIndex { $0.id == row.id }) {
+                                        // Double-tap must be attached BEFORE single-tap,
+                                        // otherwise the single-tap gesture swallows it.
+                                        GridItemCardView(item: item, isSelected: isItemSelected(item), metrics: displayMetrics)
+                                            .contentShape(Rectangle()) // full-card hit area
+                                            .id(item.id)
+                                            .overlay(clickOverlay(for: item))
+                                            .contextMenu {
+                                                itemContextMenu(item)
+                                            }
+                                    }
                                 }
                             }
                             .padding()
@@ -1578,19 +1610,6 @@ struct ContentView: View {
             projectionTask?.cancel()
             libraryRefreshTask?.cancel()
             coverPrefetchTask?.cancel()
-        }
-        .overlay(alignment: .topTrailing) {
-            if hasLoadedLibrary && isUpdatingLibrary {
-                HStack(spacing: 6) {
-                    ProgressView().controlSize(.small)
-                    Text("一覧を更新中…").font(.caption)
-                }
-                .padding(8)
-                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
-                .padding(8)
-                .allowsHitTesting(false)
-                .accessibilityLabel("一覧を更新中")
-            }
         }
     }
 
@@ -1807,7 +1826,7 @@ struct ContentView: View {
                     get: { item.isUnread },
                     set: {
                         item.isUnread = $0
-                        try? modelContext.save()
+                        commitEdits(to: [item])
                     }
                 ))
                 .toggleStyle(.checkbox)
@@ -1838,7 +1857,7 @@ struct ContentView: View {
                             get: { item.rating },
                             set: {
                                 item.rating = $0
-                                try? modelContext.save()
+                                commitEdits(to: [item])
                             }
                         ))
                         Spacer()
@@ -1938,11 +1957,8 @@ struct ContentView: View {
         item.memo = draft.memo
         item.genre = draft.genre
         item.relation = draft.relation
-        do {
-            try modelContext.save()
+        if commitEdits(to: [item]) {
             inspectorDraftIsDirty = false
-        } catch {
-            openErrorMessage = "属性情報を保存できませんでした。\n\n\(error.localizedDescription)"
         }
     }
 
@@ -2062,7 +2078,7 @@ struct ContentView: View {
     // MARK: - Classic Status Bar (Bottom Bar)
     private var classicStatusBarView: some View {
         HStack {
-            Text("合計: \(displayItems.count)件の本 / \(libraryItemCount)冊中")
+            Text("合計: \(displayListRows.count)件の本 / \(libraryItemCount)冊中")
                 .font(.system(size: 10))
                 .foregroundColor(.secondary)
 
@@ -2202,7 +2218,7 @@ struct ContentView: View {
                 for item in arrived {
                     pendingInsertedItemIDs.insert(item.id)
                     registrationIndex.update(item, relativePath: item.relativePath)
-                    projectionModels[item.id] = item
+                    models.remember(item)
                 }
                 pendingShelfReload = pendingShelfReload || shelvesTouched
                 scheduleLibraryRefresh()
@@ -2308,9 +2324,7 @@ struct ContentView: View {
                 if settleFirst {
                     try await Task.sleep(for: .milliseconds(120))
                 }
-                isUpdatingLibrary = true
                 let generation = libraryGeneration
-                let requestToken = displayToken
 
                 let needsSnapshot = LibraryRefreshDecision.needsSnapshot(
                     reason: reason,
@@ -2319,73 +2333,41 @@ struct ContentView: View {
                     requiresFullSnapshot: requiresFullProjectionSnapshot
                 )
 
+                if reason == .library { editedDuringRead.removeAll() }
                 let snapshotStart = ContinuousClock.now
                 if needsSnapshot, requiresFullProjectionSnapshot || snapshotGeneration == 0 {
+                    let structure = ownStructureRevision
                     let snapshot = try await LibrarySnapshotLoader.read(
                         modelContainer: modelContext.container
                     )
                     DropPerformanceLog.rebuild("snapshot read \(snapshot.items.count)", took: snapshotStart.duration(to: ContinuousClock.now))
-                    let modelsStart = ContinuousClock.now
+                    LaunchLog.mark("library read")
+                    let tables = await LibrarySnapshotTables.make(from: snapshot.items)
                     try Task.checkCancellation()
-                    guard generation == libraryGeneration else {
-                        isUpdatingLibrary = false
+                    // Changes from iCloud arriving meanwhile do not spoil this:
+                    // it is still newer than what is shown, and another read is
+                    // due for them. Waiting for one that nothing overtakes is
+                    // waiting for the sync to end. A change made here is another
+                    // matter — see `ownStructureRevision`.
+                    guard structure == ownStructureRevision else {
                         scheduleLibraryRefresh()
                         return
                     }
 
-                    // The models are the same objects as last time unless books
-                    // have come or gone. Asking every one of them for its
-                    // identifier again — nineteen thousand faults on the actor
-                    // drawing the window — is what a sync spent its seconds on.
-                    var models = projectionModels
-                    let wanted = Set(snapshot.items.map(\.id))
-                    if Set(models.keys) != wanted {
-                        models = models.filter { wanted.contains($0.key) }
-                        let missing = Array(wanted.subtracting(models.keys))
-
-                        // A drop adds a handful; ask for those by name. Walking
-                        // the whole library to find three books is the pause
-                        // that follows a drop.
-                        let arrived = missing.isEmpty ? [] : (try? modelContext.fetch(
-                            FetchDescriptor<Item>(predicate: #Predicate { missing.contains($0.id) })
-                        )) ?? []
-
-                        if arrived.count == missing.count {
-                            for item in arrived { models[item.id] = item }
-                        } else {
-                            // Whatever the predicate could not answer is asked
-                            // for the long way — but from the context, never
-                            // from `allItems`. The query only learns of a save
-                            // when SwiftUI next gets a turn, and a drop needs
-                            // the books it just added now. Building the list
-                            // from the query here is what left a batch drop
-                            // invisible until the app was restarted: the rows
-                            // existed, and were filtered out for having no
-                            // model to go with them.
-                            let stored = (try? modelContext.fetch(FetchDescriptor<Item>())) ?? []
-                            models.reserveCapacity(wanted.count)
-                            for (index, item) in stored.enumerated() {
-                                try Task.checkCancellation()
-                                if models[item.id] == nil, wanted.contains(item.id) {
-                                    models[item.id] = item
-                                }
-                                if index.isMultiple(of: 128) { await Task.yield() }
-                            }
-                        }
-                    }
-                    DropPerformanceLog.rebuild("snapshot models \(models.count)", took: modelsStart.duration(to: ContinuousClock.now))
+                    models.keepOnly { tables.indices[$0] != nil }
                     projectionItems = snapshot.items
-                    projectionModels = models
-                    registrationIndex.replace(models: models, snapshots: snapshot.items)
-                    DropPerformanceLog.rebuild("snapshot \(snapshot.items.count)", took: snapshotStart.duration(to: ContinuousClock.now))
-                    var snapshotIndices: [UUID: Int] = [:]
-                    snapshotIndices.reserveCapacity(snapshot.items.count)
-                    for (index, item) in snapshot.items.enumerated() {
-                        snapshotIndices[item.id] = index
+                    projectionIndices = tables.indices
+                    LibraryEditPatch.apply(
+                        models.items(Array(editedDuringRead), in: modelContext).map { LibraryItemSnapshot($0) },
+                        to: &projectionItems, indices: projectionIndices
+                    )
+                    editedDuringRead.removeAll()
+                    registrationIndex.replace(paths: tables.paths) { [models, modelContext] id in
+                        models.item(id, in: modelContext)
                     }
-                    projectionIndices = snapshotIndices
                     projectionShelves = snapshot.shelves
-                    requiresFullProjectionSnapshot = false
+                    projectionRevision &+= 1
+                    requiresFullProjectionSnapshot = generation != libraryGeneration
                     pendingUpdatedItemIDs.removeAll()
                     pendingInsertedItemIDs.removeAll()
                     pendingShelfReload = false
@@ -2394,10 +2376,12 @@ struct ContentView: View {
                     // Books this app added or removed: a few rows, not a library.
                     if !pendingInsertedItemIDs.isEmpty {
                         for itemID in pendingInsertedItemIDs {
-                            guard let item = projectionModels[itemID] else {
+                            guard let item = models.item(itemID, in: modelContext) else {
                                 requiresFullProjectionSnapshot = true
                                 break
                             }
+                            // A read may have brought it already.
+                            guard projectionIndices[itemID] == nil else { continue }
                             projectionItems.append(LibraryItemSnapshot(item))
                         }
                         var rebuiltIndices: [UUID: Int] = [:]
@@ -2419,79 +2403,173 @@ struct ContentView: View {
                     for itemID in pendingUpdatedItemIDs {
                         guard let index = projectionIndices[itemID],
                               projectionItems.indices.contains(index),
-                              let item = projectionModels[itemID] else {
+                              let item = models.item(itemID, in: modelContext) else {
                             requiresFullProjectionSnapshot = true
                             break
                         }
                         projectionItems[index] = LibraryItemSnapshot(item)
                     }
                     if requiresFullProjectionSnapshot {
-                        isUpdatingLibrary = false
                         scheduleLibraryRefresh()
                         return
                     }
                     pendingUpdatedItemIDs.removeAll()
                     snapshotGeneration = generation
+                    projectionRevision &+= 1
                 }
 
-                let values = projectionItems
-                let shelfValues = projectionShelves
-                let request = LibraryProjectionRequest(
-                    selection: sidebarSelection, search: searchText,
-                    equivalenceJSON: keywordEquivalenceRulesJson,
-                    unreadOnly: unreadFilterSelection == 1,
-                    ratings: ratingFilterSelection, types: typeFilterSelection,
-                    sortKey: sortKey, ascending: sortAscending
-                )
-                let projectionStart = ContinuousClock.now
-                let result = try await LibraryProjectionWorker.shared.project(
-                    values,
-                    shelves: shelfValues,
-                    request: request,
-                    // The snapshot's generation, not the library's. The worker
-                    // keeps a sorted copy of what it was last given, and the
-                    // library's number changes with every arriving sync change —
-                    // handing it that threw the sort away on each projection and
-                    // re-sorted twenty thousand books to change shelf.
-                    generation: snapshotGeneration
-                )
-                try Task.checkCancellation()
+                guard try await projectAndShow() else {
+                    return
+                }
                 // The library may have moved while this was projected. What was
                 // asked for is still what is wanted, so it is shown; the pending
                 // library refresh will bring the rest along. Discarding it here
                 // is what left the list frozen on the old shelf for as long as a
                 // sync lasted.
-                guard requestToken == displayToken else {
-                    isUpdatingLibrary = false
-                    return
-                }
                 if generation != libraryGeneration {
                     scheduleLibraryRefresh()
                 }
-                lastProjectedSearchText = searchText
-                DropPerformanceLog.rebuild("project \(values.count)", took: projectionStart.duration(to: ContinuousClock.now))
-                let orderedItems = result.ids.compactMap { projectionModels[$0] }
-                displayItems = orderedItems
-                displayRows = orderedItems.enumerated().map { LibraryDisplayRow(id: $0.element.id, index: $0.offset, item: $0.element) }
-                displayListRows = result.listRows.filter { projectionModels[$0.id] != nil }
-                displayListGeneration &+= 1
-                libraryItemCount = projectionItems.count
-                hasLoadedLibrary = true
-                unreadCount = result.unreadCount
-                shelfCounts = result.shelfCounts
-                isUpdatingLibrary = false
-                refreshSelectedDisplayIndex()
-
-                // A book registered a moment ago has a row only now. This is the
-                // first point at which there is something to scroll to.
-                if let revealed = selection.consumePendingReveal(visibleIDs: Set(result.ids)) {
-                    selection.scrollTargetID = revealed
-                }
             } catch is CancellationError {
-                // The replacement task owns the progress indicator.
+                // The replacement task owns the progress indicator. But it only
+                // re-projects what is in hand: a read it interrupted still has
+                // to happen, or what that read was for never appears.
+                if reason == .library { libraryReads.deferAnother() }
             } catch {
-                isUpdatingLibrary = false
+                Self.logger.error("Could not refresh the list: \(error.localizedDescription, privacy: .public)")
             }
+        }
+    }
+
+    /// Shows the library when the window opens: the list as it was last seen at
+    /// once, and then whatever has changed since, read in the background.
+    private func openLibrary() {
+        guard snapshotGeneration == 0 else {
+            refreshDisplayItems()
+            return
+        }
+        Task { @MainActor in
+            let saved = await libraryStore.savedList?.value
+            guard let saved, !saved.items.isEmpty, snapshotGeneration == 0, !libraryReads.isReading else {
+                if snapshotGeneration == 0 { refreshDisplayItems(reason: .library) }
+                return
+            }
+            projectionItems = saved.items
+            projectionShelves = saved.shelves
+            projectionIndices = Dictionary(
+                saved.items.enumerated().map { ($0.element.id, $0.offset) },
+                uniquingKeysWith: { first, _ in first }
+            )
+            projectionRevision &+= 1
+            snapshotGeneration = libraryGeneration
+            // `requiresFullProjectionSnapshot` is still set, so the refresh below
+            // reads the library whatever the generations say.
+            _ = try? await projectAndShow()
+
+            // The rows are drawn before the reading starts competing for the disk.
+            try? await Task.sleep(for: .milliseconds(200))
+            refreshDisplayItems(reason: .library)
+            #if DEBUG
+            if LibraryStore.launchMeasurementDirectory != nil { await measureResponsiveness() }
+            #endif
+        }
+    }
+
+    #if DEBUG
+    /// Fetches books the way clicking on them does while the library is being
+    /// read behind the window, and logs the longest the main actor was held up.
+    private func measureResponsiveness() async {
+        let clock = ContinuousClock()
+        let ids = displayListRows.map(\.id)
+        var longestGap = Duration.zero, longestFetch = Duration.zero
+        let began = clock.now
+        var last = began, position = 0
+        while clock.now - began < .seconds(5) {
+            try? await Task.sleep(for: .milliseconds(5))
+            longestGap = max(longestGap, clock.now - last)
+            let fetchBegan = clock.now
+            position = (position + 997) % ids.count
+            _ = shownItem(ids[position], near: position)
+            longestFetch = max(longestFetch, clock.now - fetchBegan)
+            try? await Task.sleep(for: .milliseconds(20))
+            last = clock.now
+        }
+        LaunchLog.mark("while reading: longest pause \(longestGap), longest fetch \(longestFetch)")
+    }
+    #endif
+
+    /// Saves the list for the next launch, a while after it last changed.
+    ///
+    /// One save covers everything that happened in the meantime, so a sync does
+    /// not rewrite the file every few seconds. Quitting before it runs costs the
+    /// next launch a moment of showing the list as it was a little earlier.
+    private func scheduleListSave() {
+        guard listSaveTask == nil else { return }
+        listSaveTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(5))
+            listSaveTask = nil
+            guard !Task.isCancelled, hasLoadedLibrary else { return }
+            let items = await LibraryProjectionWorker.shared.sortedItems(forGeneration: projectionRevision)
+                ?? projectionItems
+            await libraryStore.saveList(LibraryListCache(items: items, shelves: projectionShelves))
+        }
+    }
+
+    /// Projects the copies in hand and puts the result on screen.
+    ///
+    /// Answers false when what was asked for changed meanwhile — another shelf,
+    /// another search — in which case that request shows its own.
+    private func projectAndShow() async throws -> Bool {
+        let requestToken = displayToken
+        while true {
+            let revision = projectionRevision
+            let itemCount = projectionItems.count
+            let request = LibraryProjectionRequest(
+                selection: sidebarSelection, search: searchText,
+                equivalenceJSON: keywordEquivalenceRulesJson,
+                unreadOnly: unreadFilterSelection == 1,
+                ratings: ratingFilterSelection, types: typeFilterSelection,
+                sortKey: sortKey, ascending: sortAscending
+            )
+            let projectionStart = ContinuousClock.now
+            let result = try await LibraryProjectionWorker.shared.project(
+                projectionItems,
+                shelves: projectionShelves,
+                request: request,
+                // The revision of the copies, not the library's generation. The
+                // worker keeps a sorted copy of what it was last given, and the
+                // library's number changes with every arriving sync change —
+                // handing it that threw the sort away on each projection and
+                // re-sorted twenty thousand books to change shelf.
+                generation: revision
+            )
+            try Task.checkCancellation()
+            guard requestToken == displayToken else { return false }
+            // A book was edited while this was being worked out, and is already
+            // shown as edited. These rows would put the old value back.
+            guard revision == projectionRevision else { continue }
+
+            lastProjectedSearchText = searchText
+            DropPerformanceLog.rebuild("project \(itemCount)", took: projectionStart.duration(to: ContinuousClock.now))
+            // Reading the library usually finds it as it was. Leaving the table
+            // alone then is what keeps a sync from being felt while scrolling.
+            if displayListRows != result.listRows {
+                displayListRows = result.listRows
+                displayListGeneration &+= 1
+            }
+            libraryItemCount = projectionItems.count
+            if !hasLoadedLibrary { LaunchLog.mark("first rows (\(itemCount))") }
+            hasLoadedLibrary = true
+            unreadCount = result.unreadCount
+            shelfCounts = result.shelfCounts
+            refreshSelectedDisplayIndex()
+
+            // A book registered a moment ago has a row only now. This is the
+            // first point at which there is something to scroll to.
+            if let revealed = selection.consumePendingReveal(visibleIDs: Set(result.ids)) {
+                selection.scrollTargetID = revealed
+            }
+            scheduleListSave()
+            return true
         }
     }
 
@@ -2506,16 +2584,16 @@ struct ContentView: View {
     /// Moves the selection within the displayed items (keyboard nav) and keeps
     /// the newly selected row/card visible.
     private func moveSelection(by delta: Int, extending: Bool = false) {
-        guard !displayItems.isEmpty else { return }
-        let currentIndex = selectedDisplayIndex ?? displayItems.firstIndex { $0.id == selectedItemID } ?? -1
+        guard !displayListRows.isEmpty else { return }
+        let currentIndex = selectedDisplayIndex ?? displayListRows.firstIndex { $0.id == selectedItemID } ?? -1
         guard let newIndex = LibraryKeyboardNavigation.destination(
-            from: currentIndex, by: delta, count: displayItems.count
+            from: currentIndex, by: delta, count: displayListRows.count
         ) else { return }
-        let id = displayItems[newIndex].id
+        let id = displayListRows[newIndex].id
         selectedItemID = id
         selectedDisplayIndex = newIndex
         if extending {
-            let anchorID = selectionAnchorItemID ?? displayItems[max(currentIndex, 0)].id
+            let anchorID = selectionAnchorItemID ?? displayListRows[max(currentIndex, 0)].id
             selectionAnchorItemID = anchorID
             selectedItemIDs = selectionSet(from: anchorID, to: id)
         } else {
@@ -2544,9 +2622,10 @@ struct ContentView: View {
             try? await Task.sleep(for: .milliseconds(250))
             guard !Task.isCancelled, let index = selectedDisplayIndex else { return }
 
-            let requests = CoverPrefetchWindow
-                .indices(around: index, count: displayItems.count, radius: Self.coverPrefetchRadius)
-                .map { ThumbnailRequest(item: displayItems[$0]) }
+            let neighbours = CoverPrefetchWindow
+                .indices(around: index, count: displayListRows.count, radius: Self.coverPrefetchRadius)
+                .map { displayListRows[$0].id }
+            let requests = models.items(neighbours, in: modelContext).map { ThumbnailRequest(item: $0) }
             guard !requests.isEmpty, !Task.isCancelled else { return }
 
             await ThumbnailCache.shared.prefetch(requests)
@@ -2561,7 +2640,7 @@ struct ContentView: View {
             selectionAnchorItemID = nil
             return
         }
-        selectedDisplayIndex = displayItems.firstIndex { $0.id == selectedItemID }
+        selectedDisplayIndex = displayListRows.firstIndex { $0.id == selectedItemID }
         guard selectedDisplayIndex != nil else {
             self.selectedItemID = nil
             selectedItemIDs.removeAll()
@@ -2570,7 +2649,7 @@ struct ContentView: View {
             return
         }
         lastKeyboardScrollIndex = selectedDisplayIndex
-        let visibleIDs = Set(displayItems.map(\.id))
+        let visibleIDs = Set(displayListRows.map(\.id))
         selectedItemIDs.formIntersection(visibleIDs)
         if selectedItemIDs.isEmpty {
             selectedItemIDs = [selectedItemID]
@@ -2591,7 +2670,7 @@ struct ContentView: View {
         // Finder does. The anchor is where the run started, not where the
         // cursor happens to be.
         if modifiers.contains(.shift), let anchor = selectionAnchorItemID ?? selectedItemID {
-            let order = displayItems.map(\.id)
+            let order = displayListRows.map(\.id)
             if let from = order.firstIndex(of: anchor), let to = order.firstIndex(of: item.id) {
                 let range = from <= to ? from...to : to...from
                 selectedItemIDs = Set(order[range])
@@ -2608,7 +2687,7 @@ struct ContentView: View {
             if selectedItemIDs.contains(item.id) {
                 selectedItemIDs.remove(item.id)
                 if selectedItemID == item.id {
-                    selectedItemID = selectedItemIDs.compactMap { id in displayItems.first { $0.id == id } }.last?.id
+                    selectedItemID = selectedItemIDs.compactMap { id in displayListRows.first { $0.id == id } }.last?.id
                 }
             } else {
                 selectedItemIDs.insert(item.id)
@@ -2625,7 +2704,7 @@ struct ContentView: View {
             selectedDisplayIndex = nil
             lastKeyboardScrollIndex = nil
         } else {
-            selectedDisplayIndex = displayItems.firstIndex { $0.id == selectedItemID }
+            selectedDisplayIndex = displayListRows.firstIndex { $0.id == selectedItemID }
             lastKeyboardScrollIndex = selectedDisplayIndex
             prefetchNeighborCovers()
         }
@@ -2636,7 +2715,7 @@ struct ContentView: View {
         selectedItemID = primaryID
         selectionAnchorItemID = primaryID
         selectedDisplayIndex = primaryID.flatMap { id in
-            displayItems.firstIndex { $0.id == id }
+            displayListRows.firstIndex { $0.id == id }
         }
         lastKeyboardScrollIndex = selectedDisplayIndex
         if primaryID != nil {
@@ -2655,9 +2734,9 @@ struct ContentView: View {
         case .toggleColumn(let key):
             toggleColumn(key)
         case .startSlideshow(let id):
-            if let item = projectionModels[id] { startSlideshow(item) }
+            if let item = models.item(id, in: modelContext) { startSlideshow(item) }
         case .open(let id):
-            if let item = projectionModels[id] { openItem(item) }
+            if let item = models.item(id, in: modelContext) { openItem(item) }
         case .delete(let ids):
             deleteItems(books(ids), trashFiles: false)
         case .trash(let ids):
@@ -2669,29 +2748,29 @@ struct ContentView: View {
         case .toggleUnread(let ids):
             toggleUnread(for: books(ids))
         case .revealInFinder(let id):
-            if let item = projectionModels[id] { revealInFinder(item) }
+            if let item = models.item(id, in: modelContext) { revealInFinder(item) }
         case .moveFile(let id):
-            if let item = projectionModels[id] { moveItemFile(item) }
+            if let item = models.item(id, in: modelContext) { moveItemFile(item) }
         case .renameFile(let id):
-            if let item = projectionModels[id] { renameItemFile(item) }
+            if let item = models.item(id, in: modelContext) { renameItemFile(item) }
         case .editCover(let id):
-            guard projectionModels[id] != nil else { return }
+            guard models.item(id, in: modelContext) != nil else { return }
             selectedItemID = id
             selectedItemIDs = [id]
             selectionAnchorItemID = id
             showCoverEditor = true
         case .reassignFile(let id):
-            if let item = projectionModels[id] { reassignItemFile(item) }
+            if let item = models.item(id, in: modelContext) { reassignItemFile(item) }
         }
     }
 
     private func selectionSet(from anchorID: UUID, to targetID: UUID) -> Set<UUID> {
-        guard let anchorIndex = displayItems.firstIndex(where: { $0.id == anchorID }),
-              let targetIndex = displayItems.firstIndex(where: { $0.id == targetID }) else {
+        guard let anchorIndex = displayListRows.firstIndex(where: { $0.id == anchorID }),
+              let targetIndex = displayListRows.firstIndex(where: { $0.id == targetID }) else {
             return [targetID]
         }
         let bounds = min(anchorIndex, targetIndex)...max(anchorIndex, targetIndex)
-        return Set(displayItems[bounds].map(\.id))
+        return Set(displayListRows[bounds].map(\.id))
     }
 
     private struct SplitViewAutosave: NSViewRepresentable {
@@ -2783,7 +2862,7 @@ struct ContentView: View {
             var pageCounts: [DroppedFilePageCountRequest] = []
             // The index is the projection's, already built. Only a drop that
             // beats the first projection has to pay for one.
-            if registrationIndex.models.isEmpty {
+            if registrationIndex.isEmpty {
                 // From the context rather than the query, for the same reason:
                 // a drop arriving before the first projection must still be
                 // checked against books that are already there.
@@ -2819,7 +2898,7 @@ struct ContentView: View {
                     volumesByPath: &volumesByPath
                 )
                 if outcome.isNew { lastAddedID = outcome.itemID }
-                if let item = registrationIndex.models[outcome.itemID] { registered.append(item) }
+                if let item = registrationIndex.item(withID: outcome.itemID) { registered.append(item) }
                 if let request = outcome.pageCount { pageCounts.append(request) }
 
                 // The counter is a reassurance, not a readout, and every change
@@ -2852,7 +2931,7 @@ struct ContentView: View {
             if !registered.isEmpty {
                 for item in registered {
                     pendingInsertedItemIDs.insert(item.id)
-                    projectionModels[item.id] = item
+                    models.remember(item)
                 }
                 // Which shelf holds what is a second thing the list is built
                 // from, and dropping onto a shelf changes it. Left to be read
@@ -2860,6 +2939,7 @@ struct ContentView: View {
                 // they were dropped on — which is where they were being looked
                 // for.
                 addToShelfSnapshot(registered.map(\.id), shelfID: targetShelfID)
+                ownStructureRevision &+= 1
                 libraryGeneration &+= 1
                 scheduleLibraryRefresh()
             }
@@ -2875,7 +2955,7 @@ struct ContentView: View {
             for update in updates {
                 registrar.apply(update, index: registrationIndex)
             }
-            try? modelContext.save()
+            commitEdits(to: updates.compactMap { registrationIndex.item(withID: $0.itemID) })
         }
     }
 
@@ -3003,7 +3083,7 @@ struct ContentView: View {
         guard let root = askForLegacyAssetsFolder() else { return }
 
         // Snapshot (legacyID, itemID) pairs so the background task doesn't touch models
-        let pairs: [(legacyID: Int, itemID: UUID)] = allItems.compactMap { item in
+        let pairs: [(legacyID: Int, itemID: UUID)] = storedItems().compactMap { item in
             item.legacyID.map { ($0, item.id) }
         }
 
@@ -3066,7 +3146,7 @@ struct ContentView: View {
     /// thumbnail that is already a good portrait cover is left alone, so browsing a
     /// large library is not what fills the cache, one archive at a time.
     private func repairThumbnails() {
-        let items = allItems
+        let items = storedItems()
         isImporting = true
         importMessage = "サムネイルを検査しています..."
         totalBooks = items.count
@@ -3082,7 +3162,10 @@ struct ContentView: View {
             // table and read by nothing else.
             let store = CoverExtractionStore(modelContainer: modelContext.container)
             await store.importLegacyLogs()
-            let alreadyAttempted = await store.attemptedItemIDs()
+            let archiveItemIDs = Set(items.lazy.filter {
+                ArchiveReader.handles(URL(fileURLWithPath: $0.relativePath))
+            }.map(\.id))
+            let alreadyAttempted = await store.attemptedItemIDs(archiveItemIDs: archiveItemIDs)
 
             let scanResult = await Task.detached(priority: .userInitiated) {
                 await Self.scanThumbnailRepairTargets(
@@ -3109,7 +3192,7 @@ struct ContentView: View {
             // Every book this run touched is now settled, whatever came of it, so
             // the next run starts from what is on record instead of opening the
             // same archives again.
-            await store.record(outcome)
+            await store.record(outcome, archiveItemIDs: archiveItemIDs)
             await store.prune(keeping: Set(itemIDs))
 
             // Items whose cover failed to load earlier in the session are
@@ -3207,9 +3290,9 @@ struct ContentView: View {
     /// customizable format. Falls back to the classic
     /// 「(ジャンル)[作者名]タイトル.zip」 naming convention.
     private func repairEmptyTitles() {
-        var updated = 0
+        var updated: [Item] = []
 
-        for item in allItems {
+        for item in storedItems() {
             guard item.title.trimmingCharacters(in: .whitespaces).isEmpty else { continue }
 
             let fileName = (item.relativePath as NSString).lastPathComponent
@@ -3230,11 +3313,11 @@ struct ContentView: View {
             if let parsedBookType = libraryRegistrar.bookTypeIndex(for: parsed.type) {
                 item.bookType = parsedBookType
             }
-            updated += 1
+            updated.append(item)
         }
 
-        try? modelContext.save()
-        importMessage = "タイトルの補完が完了しました。\n\n・ファイル名から補完した本: \(updated)件"
+        commitEdits(to: updated)
+        importMessage = "タイトルの補完が完了しました。\n\n・ファイル名から補完した本: \(updated.count)件"
         showImportResult = true
     }
 
@@ -3243,7 +3326,7 @@ struct ContentView: View {
     /// The books an identifier list stands for, in the order they are shown.
     private func books(_ ids: [UUID]) -> [Item] {
         let wanted = Set(ids)
-        return displayItems.filter { wanted.contains($0.id) }
+        return models.items(displayListRows.map(\.id).filter(wanted.contains), in: modelContext)
     }
 
     /// The books a context menu acts on: the selection when the click landed
@@ -3251,21 +3334,63 @@ struct ContentView: View {
     private func contextTargets(for item: Item) -> [Item] {
         let ids = Set(LibraryContextTarget.ids(clicked: item.id, selection: selectedItemIDs))
         guard ids.count > 1 else { return [item] }
-        return displayItems.filter { ids.contains($0.id) }
+        return books(Array(ids))
+    }
+
+    /// Shows edited books as they now are, then saves them.
+    ///
+    /// In that order: the save is what iCloud picks up, and nobody should wait
+    /// on either to see the star they just clicked.
+    @discardableResult
+    private func commitEdits(to items: [Item]) -> Bool {
+        showEdits(to: items)
+        do {
+            try modelContext.save()
+            return true
+        } catch {
+            openErrorMessage = "属性情報を保存できませんでした。\n\n\(error.localizedDescription)"
+            return false
+        }
+    }
+
+    /// Puts edits on screen without waiting for the store.
+    private func showEdits(to items: [Item]) {
+        // The inspector commits its draft on the way out, which may be because
+        // the book was deleted. Reading anything of a deleted model traps.
+        let edits = items
+            .filter { $0.modelContext != nil && !$0.isDeleted }
+            .map { LibraryItemSnapshot($0) }
+        guard !edits.isEmpty else { return }
+        if libraryReads.isReading {
+            editedDuringRead.formUnion(edits.map(\.id))
+        }
+        LibraryEditPatch.apply(edits, to: &projectionItems, indices: projectionIndices)
+        LibraryEditPatch.apply(edits, to: &displayListRows)
+        displayListGeneration &+= 1
+        projectionRevision &+= 1
+
+        // The rows are right already. What follows from the edit — the sort
+        // order, the filters, the counts in the sidebar — is worked out off the
+        // main actor.
+        editProjectionTask?.cancel()
+        editProjectionTask = Task { @MainActor in
+            guard snapshotGeneration != 0 else { return }
+            _ = try? await projectAndShow()
+        }
     }
 
     private func setRating(_ rating: Int, for items: [Item]) {
         let changed = items.filter { $0.rating != rating }
         guard !changed.isEmpty else { return }
         for item in changed { item.rating = rating }
-        try? modelContext.save()
+        commitEdits(to: changed)
     }
 
     private func setBookType(_ type: Int, for items: [Item]) {
         let changed = items.filter { $0.bookType != type }
         guard !changed.isEmpty else { return }
         for item in changed { item.bookType = type }
-        try? modelContext.save()
+        commitEdits(to: changed)
     }
 
     /// Marks them all read, or all unread.
@@ -3282,7 +3407,7 @@ struct ContentView: View {
         let changed = items.filter { $0.isUnread != markUnread }
         guard !changed.isEmpty else { return }
         for item in changed { item.isUnread = markUnread }
-        try? modelContext.save()
+        commitEdits(to: changed)
     }
 
     /// Deletes several at once, taking their files to the Trash first when asked.
@@ -3416,7 +3541,7 @@ struct ContentView: View {
         let selectedIDs = selectedItemIDs.isEmpty
             ? Set(selectedItemID.map { [$0] } ?? [])
             : selectedItemIDs
-        return displayItems.filter { selectedIDs.contains($0.id) }
+        return books(Array(selectedIDs))
     }
 
     /// What a press of delete is about to do, held until it is confirmed.
@@ -3460,8 +3585,7 @@ struct ContentView: View {
 
     /// Carries out what was asked for, against the books that are still there.
     private func performPendingDeletion(_ deletion: PendingDeletion) {
-        let wanted = Set(deletion.itemIDs)
-        let items = displayItems.filter { wanted.contains($0.id) }
+        let items = books(deletion.itemIDs)
         guard !items.isEmpty else { return }
 
         if let shelfID = deletion.shelfID,
@@ -3522,6 +3646,8 @@ struct ContentView: View {
         guard let shelfID,
               let position = projectionShelves.firstIndex(where: { $0.id == shelfID }) else { return }
         projectionShelves[position] = amend(projectionShelves[position])
+        projectionRevision &+= 1
+        ownStructureRevision &+= 1
     }
 
     /// Takes books out of what is on screen, without waiting for the store.
@@ -3532,12 +3658,11 @@ struct ContentView: View {
     private func takeOutOfView(_ ids: Set<UUID>) {
         guard !ids.isEmpty else { return }
 
+        editedDuringRead.subtract(ids)
+        projectionRevision &+= 1
+        ownStructureRevision &+= 1
         projectionItems.removeAll { ids.contains($0.id) }
         displayListRows.removeAll { ids.contains($0.id) }
-        displayItems.removeAll { ids.contains($0.id) }
-        displayRows = displayItems.enumerated().map {
-            LibraryDisplayRow(id: $0.element.id, index: $0.offset, item: $0.element)
-        }
         displayListGeneration &+= 1
 
         var rebuiltIndices: [UUID: Int] = [:]
@@ -3548,16 +3673,16 @@ struct ContentView: View {
         projectionIndices = rebuiltIndices
 
         for id in ids {
-            projectionModels[id] = nil
             registrationIndex.remove(id)
         }
+        models.forget(ids)
         libraryItemCount = max(0, libraryItemCount - ids.count)
     }
 
     private func clearSelection(afterRemoving removedIDs: Set<UUID>) {
         selectedItemIDs.subtract(removedIDs)
         if let selectedItemID, removedIDs.contains(selectedItemID) {
-            self.selectedItemID = selectedItemIDs.compactMap { id in displayItems.first { $0.id == id } }.first?.id
+            self.selectedItemID = selectedItemIDs.compactMap { id in displayListRows.first { $0.id == id } }.first?.id
         }
         if let selectionAnchorItemID, removedIDs.contains(selectionAnchorItemID) {
             self.selectionAnchorItemID = selectedItemID
@@ -3911,6 +4036,7 @@ struct ContentView: View {
     private func markRead(_ item: Item) {
         item.isUnread = false
         item.lastReadDate = Date()
+        commitEdits(to: [item])
     }
 
     private func open(fileURL: URL, withApp appURL: URL, releasing resolved: ResolvedItemFile) {

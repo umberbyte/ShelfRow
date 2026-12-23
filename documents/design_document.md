@@ -243,6 +243,11 @@ ShelfRow ではこの思想を次の仕様として継承する。
 *   **構造:** `nonisolated struct ZipExtractor`
 *   **重要:** 旧実装は `/usr/bin/unzip` を子プロセス起動していたが、**App Sandbox では security-scoped アクセス権が子プロセスに継承されず**外部ボリューム上のZIPを読めなかった。そのため `FileHandle`＋`Compression` による純Swift実装（セントラルディレクトリ解析＋raw deflate）へ全面移行。ZIP64・日本語ファイル名（UTF-8/Shift_JIS）対応。
 
+### 6.3.1 `ArchiveReader` (RAR / 7z リーダー)
+*   **構造:** `nonisolated enum ArchiveReader`。macOS 標準の libarchive をアプリ内で呼ぶ（`-larchive`、宣言は `ShelfRow-Bridging-Header.h`）。RAR4 / RAR5 / 7z に対応し、パスワード付きは読めない。
+*   **使い分け:** 拡張子が `rar` / `7z` なら `ArchiveReader`、`zip` なら `ZipExtractor`。呼び分けは `ItemFileAccess` が行い、他の箇所は形式を意識しない。
+*   **重要:** 目次が無く先頭から順にたどる形式なので、複数ページを調べるときは `ItemFileAccess.firstPageData` を使い、1回の走査で済ませる。
+
 ### 6.4 `ItemFileAccess` / `SmartConditions` (共通基盤)
 *   `ItemFileAccess`: `resolve`（アイテム個別→ボリュームの順でsecurity-scoped解決）、`listPages`/`loadPageData`、`PathParser`、`CoverSelector`（連番ヒューリスティック）、`FileNameParser`（カスタムフォーマット解析＋`(ジャンル)[作者名]タイトル` フォールバック）。
 *   `SmartConditions`/`SmartConditionsCodec`: スマート条件のレガシー互換JSON⇔構造体変換とAND評価、`BookTypeInfo`（種別カラー/アイコン）。
@@ -323,7 +328,10 @@ App Sandbox 有効を前提に、外部ストレージ・旧アプリ資産へ�
 
 *   **Entitlements (`ShelfRow.entitlements`):** `com.apple.security.app-sandbox` / `com.apple.security.files.user-selected.read-write` / **`com.apple.security.files.bookmarks.app-scope`**。ビルド設定 `ENABLE_USER_SELECTED_FILES = readwrite`。
 *   **アクセス権の永続化:** ユーザーが `NSOpenPanel` で選んだURL（ボリュームのルート、旧サムネイルフォルダ、D&Dで登録したファイル）から Security-Scoped Bookmark を生成し、`Volume.bookmarkData` または `Item.bookmarkData` に保存。解決は**アイテム個別 → ボリューム**の順。
-*   **子プロセス禁止:** security-scoped 権限は子プロセスに継承されないため、ZIP展開等は必ずアプリ内（純Swift `ZipExtractor`）で実施する。
+*   **子プロセス禁止:** security-scoped 権限は子プロセスに継承されないため、ZIP展開等は必ずアプリ内（`ZipExtractor` / `ArchiveReader`）で実施する。
+*   **起動時の表示:** `LibraryListCache`（前回の一覧）を先に描き、その後で裏からDBを読んで差分を直す。一覧を描く経路で `Item` を全件取得しないこと。本のオブジェクトは `LibraryModels` から必要な分だけ取り出す。`LibraryItemSnapshot` の項目を変えたら `LibraryListCache.version` を上げる。
+*   **編集は `commitEdits(to:)` を通す:** 一覧は値のコピーから描かれるため、モデルを書き換えて保存するだけでは画面に出ない。本の属性を変える処理は必ずここを通し、コピーの差し替えと保存を続けて行う。
+*   **表示言語:** 開発言語は日本語（`developmentRegion = ja`、`ja.lproj`）。これを外すと、メニューバーと入力欄の右クリックメニューが英語に戻る。
 *   **外部起動時の権限保持:** 外部ヘルパー起動後、対象が開かれるまで security-scoped アクセスを一定時間（約10秒）保持してから解放する。
 
 ---
